@@ -1,0 +1,676 @@
+const express = require("express");
+const http = require("node:http");
+const { WebSocketServer, WebSocket } = require("ws");
+
+const app = express();
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server, maxPayload: 16 * 1024 });
+
+const PORT = Number(process.env.PORT || 3000);
+const PASSWORD = process.env.CONTROLLER_PASSWORD || "1324576890";
+
+const state = {
+  teams: [
+    { id: "team-1", name: "紅隊", score: 0 },
+    { id: "team-2", name: "藍隊", score: 0 }
+  ],
+  timer: {
+    enabled: false,
+    duration: 600,
+    remaining: 600,
+    running: false,
+    endTime: null
+  }
+};
+
+let nextTeamId = 3;
+const clients = new Set();
+
+const PAGE = `<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>即時計分表</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: #0d111b;
+      color: #fff;
+      font-family: system-ui, sans-serif;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 18px;
+      border-bottom: 1px solid #30384a;
+    }
+    h1 { margin: 0; font-size: 24px; }
+    h2 { margin-top: 0; }
+    button, input {
+      min-height: 42px;
+      margin: 4px;
+      border: 1px solid #455269;
+      border-radius: 8px;
+      font: inherit;
+    }
+    button {
+      padding: 8px 14px;
+      background: #2864df;
+      color: #fff;
+      cursor: pointer;
+      font-weight: 700;
+    }
+    button.secondary { background: #394457; }
+    button.danger { background: #b83232; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    input {
+      padding: 8px 10px;
+      background: #171d29;
+      color: #fff;
+    }
+    #timer {
+      padding: 12px;
+      text-align: center;
+      font-size: clamp(42px, 8vw, 90px);
+      font-weight: 800;
+      font-variant-numeric: tabular-nums;
+    }
+    #timer[hidden], #login[hidden], #control[hidden] {
+      display: none;
+    }
+    #teams {
+      min-height: calc(100vh - 100px);
+      display: grid;
+      grid-template-columns: repeat(var(--team-count, 2), minmax(0, 1fr));
+    }
+    .score-team {
+      display: grid;
+      align-content: center;
+      justify-items: center;
+      min-height: 250px;
+      padding: 24px;
+      text-align: center;
+      border-right: 1px solid #30384a;
+      border-bottom: 1px solid #30384a;
+    }
+    .score-team:last-child { border-right: 0; }
+    .team-name-display {
+      font-size: clamp(22px, 4vw, 48px);
+      overflow-wrap: anywhere;
+    }
+    .team-score-display {
+      margin-top: 12px;
+      font-size: clamp(90px, 17vw, 220px);
+      line-height: 1;
+      font-weight: 900;
+      font-variant-numeric: tabular-nums;
+    }
+    #login, #control {
+      max-width: 1000px;
+      margin: 18px auto;
+      padding: 18px;
+      border: 1px solid #455269;
+      border-radius: 12px;
+      background: #171d29;
+    }
+    #login { max-width: 420px; }
+    #password {
+      width: 100%;
+      max-width: none;
+    }
+    #controls {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+    }
+    .control-team {
+      padding: 14px;
+      border-radius: 10px;
+      background: #222b3c;
+      text-align: center;
+    }
+    .team-name-input {
+      width: 100%;
+      max-width: none;
+    }
+    .control-score {
+      font-size: 42px;
+      font-weight: 800;
+    }
+    .score-buttons {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+    }
+    .toolbar, .timer-controls {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin: 8px 0;
+    }
+    #timerDuration { width: 110px; }
+    @media (max-width: 650px) {
+      #teams { grid-template-columns: 1fr !important; }
+      .score-team { border-right: 0; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>即時計分表</h1>
+    <button id="controlButton" type="button">控制</button>
+  </header>
+
+  <div id="timer" hidden>00:00</div>
+  <main id="teams"></main>
+
+  <section id="login" hidden>
+    <h2>控制登入</h2>
+    <form id="loginForm">
+      <label for="password">請輸入控制密碼</label>
+      <input id="password" type="password"
+             autocomplete="current-password" required>
+      <button type="submit">登入</button>
+      <button id="cancelLogin" type="button" class="secondary">取消</button>
+    </form>
+    <p id="loginMessage" role="status"></p>
+  </section>
+
+  <section id="control" hidden>
+    <h2>計分控制</h2>
+
+    <div class="toolbar">
+      <button id="addTeam" type="button">新增隊伍</button>
+      <button id="resetScores" type="button" class="danger">所有分數歸零</button>
+      <button id="logout" type="button" class="secondary">登出控制</button>
+    </div>
+
+    <div class="timer-controls">
+      <label>
+        <input id="timerEnabled" type="checkbox">
+        啟用計時
+      </label>
+      <label for="timerDuration">秒數</label>
+      <input id="timerDuration" type="number" min="1" value="600">
+      <button id="setTimer" type="button" class="secondary">設定時間</button>
+      <button id="timerStart" type="button">開始</button>
+      <button id="timerPause" type="button" class="secondary">暫停</button>
+      <button id="timerReset" type="button" class="secondary">重設計時</button>
+    </div>
+
+    <div id="controls"></div>
+  </section>
+
+  <script>
+    const teamsElement = document.getElementById("teams");
+    const controlsElement = document.getElementById("controls");
+    const timerElement = document.getElementById("timer");
+    const loginElement = document.getElementById("login");
+    const controlElement = document.getElementById("control");
+    const loginMessage = document.getElementById("loginMessage");
+
+    let socket = null;
+    let authenticated = false;
+
+    function connect() {
+      const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+      socket = new WebSocket(protocol + "//" + location.host);
+
+      socket.addEventListener("message", function(event) {
+        let message;
+
+        try {
+          message = JSON.parse(event.data);
+        } catch {
+          return;
+        }
+
+        if (message.type === "state") {
+          render(message.state);
+        }
+
+        if (message.type === "authResult") {
+          if (message.success) {
+            authenticated = true;
+            loginElement.hidden = true;
+            controlElement.hidden = false;
+            loginMessage.textContent = "";
+          } else {
+            loginMessage.textContent = "密碼錯誤，請再試一次。";
+          }
+        }
+      });
+
+      socket.addEventListener("close", function() {
+        authenticated = false;
+        controlElement.hidden = true;
+        setTimeout(connect, 1000);
+      });
+    }
+
+    function sendAction(action, payload) {
+      if (!authenticated || !socket || socket.readyState !== WebSocket.OPEN) {
+        return;
+      }
+
+      socket.send(JSON.stringify({
+        type: "action",
+        action: action,
+        payload: payload || {}
+      }));
+    }
+
+    function formatTime(seconds) {
+      const minutes = Math.floor(seconds / 60);
+      const remainder = seconds % 60;
+
+      return String(minutes).padStart(2, "0") + ":" +
+        String(remainder).padStart(2, "0");
+    }
+
+    function render(state) {
+      teamsElement.style.setProperty("--team-count", state.teams.length);
+      teamsElement.replaceChildren();
+
+      state.teams.forEach(function(team) {
+        const card = document.createElement("section");
+        card.className = "score-team";
+
+        const name = document.createElement("div");
+        name.className = "team-name-display";
+        name.textContent = team.name;
+
+        const score = document.createElement("div");
+        score.className = "team-score-display";
+        score.textContent = team.score;
+
+        card.append(name, score);
+        teamsElement.appendChild(card);
+      });
+
+      timerElement.hidden = !state.timer.enabled;
+      timerElement.textContent = formatTime(state.timer.remaining);
+
+      if (authenticated) {
+        renderControls(state);
+      }
+    }
+
+    function renderControls(state) {
+      document.getElementById("timerEnabled").checked =
+        state.timer.enabled;
+      document.getElementById("timerDuration").value =
+        state.timer.duration;
+
+      controlsElement.replaceChildren();
+
+      state.teams.forEach(function(team) {
+        const card = document.createElement("section");
+        card.className = "control-team";
+
+        const nameInput = document.createElement("input");
+        nameInput.className = "team-name-input";
+        nameInput.value = team.name;
+        nameInput.setAttribute("aria-label", "隊伍名稱");
+
+        nameInput.addEventListener("change", function() {
+          sendAction("setTeamName", {
+            id: team.id,
+            name: nameInput.value
+          });
+        });
+
+        const score = document.createElement("div");
+        score.className = "control-score";
+        score.textContent = team.score;
+
+        const buttons = document.createElement("div");
+        buttons.className = "score-buttons";
+
+        [
+          { label: "+1", delta: 1 },
+          { label: "-1", delta: -1 },
+          { label: "+10", delta: 10 },
+          { label: "-10", delta: -10 }
+        ].forEach(function(item) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.textContent = item.label;
+          button.addEventListener("click", function() {
+            sendAction("changeScore", {
+              id: team.id,
+              delta: item.delta
+            });
+          });
+          buttons.appendChild(button);
+        });
+
+        const removeButton = document.createElement("button");
+        removeButton.type = "button";
+        removeButton.className = "danger";
+        removeButton.textContent = "移除隊伍";
+        removeButton.disabled = state.teams.length <= 1;
+        removeButton.addEventListener("click", function() {
+          sendAction("removeTeam", { id: team.id });
+        });
+
+        card.append(nameInput, score, buttons, removeButton);
+        controlsElement.appendChild(card);
+      });
+    }
+
+    document.getElementById("controlButton").addEventListener(
+      "click",
+      function() {
+        if (authenticated) {
+          controlElement.hidden = !controlElement.hidden;
+          return;
+        }
+
+        loginElement.hidden = false;
+        loginMessage.textContent = "";
+        document.getElementById("password").focus();
+      }
+    );
+
+    document.getElementById("cancelLogin").addEventListener(
+      "click",
+      function() {
+        loginElement.hidden = true;
+      }
+    );
+
+    document.getElementById("loginForm").addEventListener(
+      "submit",
+      function(event) {
+        event.preventDefault();
+
+        if (!socket || socket.readyState !== WebSocket.OPEN) {
+          loginMessage.textContent = "連線中，請稍後再試。";
+          return;
+        }
+
+        socket.send(JSON.stringify({
+          type: "auth",
+          password: document.getElementById("password").value
+        }));
+
+        document.getElementById("password").value = "";
+        loginMessage.textContent = "正在驗證…";
+      }
+    );
+
+    document.getElementById("logout").addEventListener(
+      "click",
+      function() {
+        if (socket && socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: "logout" }));
+        }
+
+        authenticated = false;
+        controlElement.hidden = true;
+        loginElement.hidden = true;
+      }
+    );
+
+    document.getElementById("addTeam").addEventListener(
+      "click",
+      function() {
+        sendAction("addTeam");
+      }
+    );
+
+    document.getElementById("resetScores").addEventListener(
+      "click",
+      function() {
+        if (confirm("確定要讓所有隊伍分數歸零嗎？")) {
+          sendAction("resetScores");
+        }
+      }
+    );
+
+    document.getElementById("timerEnabled").addEventListener(
+      "change",
+      function(event) {
+        sendAction("setTimerEnabled", {
+          enabled: event.target.checked
+        });
+      }
+    );
+
+    document.getElementById("setTimer").addEventListener(
+      "click",
+      function() {
+        sendAction("setTimerDuration", {
+          duration: Number(document.getElementById("timerDuration").value)
+        });
+      }
+    );
+
+    document.getElementById("timerStart").addEventListener(
+      "click",
+      function() {
+        sendAction("timerStart");
+      }
+    );
+
+    document.getElementById("timerPause").addEventListener(
+      "click",
+      function() {
+        sendAction("timerPause");
+      }
+    );
+
+    document.getElementById("timerReset").addEventListener(
+      "click",
+      function() {
+        sendAction("timerReset");
+      }
+    );
+
+    connect();
+  </script>
+</body>
+</html>`;
+
+function updateTimer() {
+  if (!state.timer.running || !state.timer.endTime) {
+    return;
+  }
+
+  state.timer.remaining = Math.max(
+    0,
+    Math.ceil((state.timer.endTime - Date.now()) / 1000)
+  );
+
+  if (state.timer.remaining === 0) {
+    state.timer.running = false;
+    state.timer.endTime = null;
+  }
+}
+
+function broadcastState() {
+  updateTimer();
+
+  const message = JSON.stringify({
+    type: "state",
+    state
+  });
+
+  for (const client of clients) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(message);
+    }
+  }
+}
+
+function handleAction(action, payload = {}) {
+  switch (action) {
+    case "setTeamName": {
+      const team = state.teams.find(item => item.id === payload.id);
+
+      if (team && typeof payload.name === "string") {
+        team.name = payload.name.trim().slice(0, 30) || "未命名隊伍";
+      }
+      break;
+    }
+
+    case "addTeam":
+      if (state.teams.length < 20) {
+        state.teams.push({
+          id: "team-" + nextTeamId++,
+          name: "隊伍 " + (state.teams.length + 1),
+          score: 0
+        });
+      }
+      break;
+
+    case "removeTeam":
+      if (state.teams.length > 1) {
+        state.teams = state.teams.filter(team => team.id !== payload.id);
+      }
+      break;
+
+    case "changeScore": {
+      const team = state.teams.find(item => item.id === payload.id);
+      const delta = Number(payload.delta);
+
+      if (team && [1, -1, 10, -10].includes(delta)) {
+        team.score = Math.max(0, team.score + delta);
+      }
+      break;
+    }
+
+    case "resetScores":
+      state.teams.forEach(team => {
+        team.score = 0;
+      });
+      break;
+
+    case "setTimerEnabled":
+      state.timer.enabled = Boolean(payload.enabled);
+
+      if (!state.timer.enabled) {
+        state.timer.running = false;
+        state.timer.endTime = null;
+      }
+      break;
+
+    case "setTimerDuration": {
+      const requestedDuration = Number(payload.duration);
+      const duration = Math.max(
+        1,
+        Math.min(86400, Math.trunc(requestedDuration || 600))
+      );
+
+      state.timer.duration = duration;
+
+      if (!state.timer.running) {
+        state.timer.remaining = duration;
+      }
+      break;
+    }
+
+    case "timerStart":
+      if (state.timer.enabled) {
+        if (state.timer.remaining <= 0) {
+          state.timer.remaining = state.timer.duration;
+        }
+
+        state.timer.running = true;
+        state.timer.endTime =
+          Date.now() + state.timer.remaining * 1000;
+      }
+      break;
+
+    case "timerPause":
+      updateTimer();
+      state.timer.running = false;
+      state.timer.endTime = null;
+      break;
+
+    case "timerReset":
+      state.timer.running = false;
+      state.timer.endTime = null;
+      state.timer.remaining = state.timer.duration;
+      break;
+
+    default:
+      return;
+  }
+
+  broadcastState();
+}
+
+app.get("/", function(request, response) {
+  response
+    .status(200)
+    .type("html")
+    .set("Cache-Control", "no-store")
+    .send(PAGE);
+});
+
+app.get("*", function(request, response) {
+  response.status(404).send("找不到頁面");
+});
+
+wss.on("connection", function(socket) {
+  socket.isController = false;
+  clients.add(socket);
+
+  socket.send(JSON.stringify({
+    type: "state",
+    state
+  }));
+
+  socket.on("message", function(raw) {
+    let message;
+
+    try {
+      message = JSON.parse(raw.toString());
+    } catch {
+      return;
+    }
+
+    if (message.type === "auth") {
+      socket.isController = message.password === PASSWORD;
+
+      socket.send(JSON.stringify({
+        type: "authResult",
+        success: socket.isController
+      }));
+
+      return;
+    }
+
+    if (message.type === "logout") {
+      socket.isController = false;
+      return;
+    }
+
+    // 伺服器端再次檢查登入狀態，未登入的控制指令一律不執行。
+    if (message.type === "action" && socket.isController) {
+      handleAction(message.action, message.payload || {});
+    }
+  });
+
+  socket.on("close", function() {
+    clients.delete(socket);
+  });
+});
+
+setInterval(function() {
+  if (state.timer.running) {
+    broadcastState();
+  }
+}, 500);
+
+server.listen(PORT, "0.0.0.0", function() {
+  console.log("計分表已啟動，連接埠：" + PORT);
+});
